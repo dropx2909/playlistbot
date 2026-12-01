@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import random
 from pathlib import Path
 
@@ -7,8 +8,9 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-TOKEN = os.getenv("TOKEN")  # токен от @BotFather
-DB = Path("data.json")
+TOKEN = os.getenv("TOKEN")  # токен от @BotFather (переменная окружения)
+DB = Path(os.getenv("DB_PATH", "data.json"))
+DB.parent.mkdir(parents=True, exist_ok=True)
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
