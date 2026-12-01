@@ -7,7 +7,7 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-TOKEN = "9295185337:AAGfDsTz6l4MdWWOjpP4xDOpNVGlvJbnwic"  # токен от @BotFather
+TOKEN = os.getenv("TOKEN")  # токен от @BotFather
 DB = Path("data.json")
 
 bot = Bot(TOKEN)
