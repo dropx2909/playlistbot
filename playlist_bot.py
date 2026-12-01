@@ -2,206 +2,290 @@ import asyncio
 import json
 import os
 import random
+from html import escape as esc
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
+from aiogram.types import InputMediaAudio
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 TOKEN = os.getenv("TOKEN")  # токен от @BotFather (переменная окружения)
 DB = Path(os.getenv("DB_PATH", "data.json"))
 DB.parent.mkdir(parents=True, exist_ok=True)
+GROUP = 10  # сколько треков отправлять пачкой (максимум Telegram)
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
-
-# ---------- хранилище ----------
-def load():
-    return json.loads(DB.read_text("utf-8")) if DB.exists() else {}
+# ---------- хранилище: всё в памяти, на диск пишем только при изменениях ----------
+DATA = json.loads(DB.read_text("utf-8")) if DB.exists() else {}
 
 
-def save(data):
-    DB.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+def save():
+    tmp = DB.with_suffix(".tmp")
+    tmp.write_text(json.dumps(DATA, ensure_ascii=False), "utf-8")
+    tmp.replace(DB)
 
 
 def get_user(uid):
-    data = load()
-    user = data.setdefault(str(uid), {})
-    user.setdefault("tracks", [])
-    user.setdefault("queue", [])
-    user.setdefault("history", [])
-    return data, user
+    u = DATA.setdefault(str(uid), {})
+    u.setdefault("tracks", [])
+    u.setdefault("queue", [])
+    u.setdefault("history", [])
+    return u
 
 
 def short(text, n=36):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-# ---------- кнопки (строгие чёрные символы вместо цветных эмодзи) ----------
+def fit(lines, limit=3500):
+    out, size = [], 0
+    for ln in lines:
+        size += len(ln) + 1
+        if size > limit:
+            out.append("…")
+            break
+        out.append(ln)
+    return "\n".join(out)
+
+
+# ---------- автоочистка чата ----------
+play_msgs = {}  # сообщения с треками (chat_id -> [message_id])
+info_msgs = {}  # служебные сообщения: списки, подтверждения
+
+
+async def wipe(chat_id, *stores):
+    ids = []
+    for s in stores:
+        ids += s.pop(chat_id, [])
+    if ids:
+        await asyncio.gather(
+            *(bot.delete_message(chat_id, i) for i in ids), return_exceptions=True
+        )
+
+
+async def info(chat_id, text, kb=None):
+    await wipe(chat_id, info_msgs)
+    msg = await bot.send_message(
+        chat_id, text, parse_mode="HTML", reply_markup=kb or menu()
+    )
+    info_msgs[chat_id] = [msg.message_id]
+
+
+# ---------- кнопки ----------
 def menu():
     kb = InlineKeyboardBuilder()
     kb.button(text="♫  Случайный трек", callback_data="random")
     kb.button(text="«  Назад", callback_data="prev")
     kb.button(text="Дальше  »", callback_data="next")
+    kb.button(text="▶  Играть очередь", callback_data="playq")
+    kb.button(text="⇉  Микс из 10", callback_data="mix")
     kb.button(text="✚  В очередь", callback_data="pick")
     kb.button(text="⇄  Перемешать", callback_data="shuffle")
     kb.button(text="☰  Очередь", callback_data="queue")
     kb.button(text="♪  Плейлист", callback_data="list")
     kb.button(text="✕  Очистить очередь", callback_data="clear")
-    kb.adjust(1, 2, 2, 2, 1)
+    kb.adjust(1, 2, 2, 2, 2, 1)
     return kb.as_markup()
 
 
 # ---------- команды ----------
 @dp.message(Command("start"))
 async def start(m: types.Message):
-    await m.answer(
+    await info(
+        m.chat.id,
         "♫  <b>Твой плейлист</b>\n\n"
         "Отправь мне аудиофайлы, и я их сохраню.\n"
         "Управление кнопками ниже.",
-        parse_mode="HTML",
-        reply_markup=menu(),
     )
 
 
 @dp.message(F.audio)
 async def add_track(m: types.Message):
     a = m.audio
+    u = get_user(m.from_user.id)
+    if any(t.get("uid") == a.file_unique_id for t in u["tracks"]):
+        return await info(m.chat.id, "✕  Этот трек уже есть в плейлисте")
     title = (
         f"{a.performer} — {a.title}"
         if a.performer and a.title
         else a.title or a.file_name or "Без названия"
     )
-    data, user = get_user(m.from_user.id)
-    user["tracks"].append({"id": a.file_id, "title": title})
-    save(data)
-    await m.answer(
-        f"✚  Добавлено: <b>{title}</b>\nВсего треков: {len(user['tracks'])}",
-        parse_mode="HTML",
-        reply_markup=menu(),
+    u["tracks"].append({"id": a.file_id, "uid": a.file_unique_id, "title": title})
+    save()
+    await info(
+        m.chat.id,
+        f"✚  Добавлено: <b>{esc(title)}</b>\nВсего треков: {len(u['tracks'])}",
     )
 
 
 # ---------- воспроизведение ----------
-async def play(c: types.CallbackQuery, data, user, idx, record=True):
+async def play(c: types.CallbackQuery, u, idxs, record=True):
+    chat_id = c.message.chat.id
+    await wipe(chat_id, play_msgs, info_msgs)
     if record:
-        user["history"].append(idx)
-        user["history"] = user["history"][-50:]
-    save(data)
-    t = user["tracks"][idx]
-    await c.message.answer_audio(
-        t["id"],
-        caption=f"♫  <b>{t['title']}</b>",
-        parse_mode="HTML",
-        reply_markup=menu(),
-    )
+        u["history"] = (u["history"] + idxs)[-50:]
+        save()
+    tracks = [u["tracks"][i] for i in idxs]
+    if len(tracks) == 1:
+        t = tracks[0]
+        msg = await bot.send_audio(
+            chat_id,
+            t["id"],
+            caption=f"♫  <b>{esc(t['title'])}</b>",
+            parse_mode="HTML",
+            reply_markup=menu(),
+        )
+        play_msgs[chat_id] = [msg.message_id]
+    else:
+        msgs = await bot.send_media_group(
+            chat_id, [InputMediaAudio(media=t["id"]) for t in tracks]
+        )
+        lines = [f"{n}.  {esc(t['title'])}" for n, t in enumerate(tracks, 1)]
+        note = await bot.send_message(
+            chat_id,
+            "♫  <b>Играет подборка</b>\n\n" + fit(lines),
+            parse_mode="HTML",
+            reply_markup=menu(),
+        )
+        play_msgs[chat_id] = [m.message_id for m in msgs] + [note.message_id]
 
 
 @dp.callback_query(F.data == "random")
 async def random_track(c: types.CallbackQuery):
-    data, user = get_user(c.from_user.id)
-    if not user["tracks"]:
+    u = get_user(c.from_user.id)
+    if not u["tracks"]:
         return await c.answer("Плейлист пуст. Отправь аудио", show_alert=True)
-    await play(c, data, user, random.randrange(len(user["tracks"])))
     await c.answer()
+    await play(c, u, [random.randrange(len(u["tracks"]))])
 
 
 @dp.callback_query(F.data == "next")
 async def next_track(c: types.CallbackQuery):
-    data, user = get_user(c.from_user.id)
-    if not user["queue"]:
+    u = get_user(c.from_user.id)
+    if not u["queue"]:
         return await c.answer("Очередь пуста", show_alert=True)
-    idx = user["queue"].pop(0)
-    await play(c, data, user, idx)
     await c.answer()
+    idx = u["queue"].pop(0)
+    await play(c, u, [idx])
 
 
 @dp.callback_query(F.data == "prev")
 async def prev_track(c: types.CallbackQuery):
-    data, user = get_user(c.from_user.id)
-    if len(user["history"]) < 2:
+    u = get_user(c.from_user.id)
+    if len(u["history"]) < 2:
         return await c.answer("Предыдущего трека нет", show_alert=True)
-    user["history"].pop()  # убираем текущий
-    idx = user["history"][-1]
-    await play(c, data, user, idx, record=False)
     await c.answer()
+    u["history"].pop()  # убираем текущий
+    await play(c, u, [u["history"][-1]], record=False)
+
+
+@dp.callback_query(F.data == "playq")
+async def play_queue(c: types.CallbackQuery):
+    u = get_user(c.from_user.id)
+    if not u["queue"]:
+        return await c.answer("Очередь пуста", show_alert=True)
+    await c.answer()
+    idxs, u["queue"] = u["queue"][:GROUP], u["queue"][GROUP:]
+    await play(c, u, idxs)
+
+
+@dp.callback_query(F.data == "mix")
+async def mix(c: types.CallbackQuery):
+    u = get_user(c.from_user.id)
+    if not u["tracks"]:
+        return await c.answer("Плейлист пуст", show_alert=True)
+    await c.answer()
+    idxs = random.sample(range(len(u["tracks"])), min(GROUP, len(u["tracks"])))
+    await play(c, u, idxs)
 
 
 # ---------- очередь ----------
 @dp.callback_query(F.data == "pick")
 async def pick(c: types.CallbackQuery):
-    _, user = get_user(c.from_user.id)
-    if not user["tracks"]:
+    u = get_user(c.from_user.id)
+    if not u["tracks"]:
         return await c.answer("Плейлист пуст", show_alert=True)
+    await c.answer()
     kb = InlineKeyboardBuilder()
-    for i, t in enumerate(user["tracks"]):
+    for i, t in list(enumerate(u["tracks"]))[-40:]:  # последние 40 треков
         kb.button(text=f"{i + 1}  ·  {short(t['title'])}", callback_data=f"add:{i}")
     kb.button(text="‹  Закрыть", callback_data="close")
     kb.adjust(1)
-    await c.message.answer("✚  Что добавить в очередь?", reply_markup=kb.as_markup())
-    await c.answer()
+    await info(c.message.chat.id, "✚  Что добавить в очередь?", kb.as_markup())
 
 
 @dp.callback_query(F.data.startswith("add:"))
 async def add_to_queue(c: types.CallbackQuery):
     idx = int(c.data.split(":")[1])
-    data, user = get_user(c.from_user.id)
-    user["queue"].append(idx)
-    save(data)
-    await c.answer(f"✚ {short(user['tracks'][idx]['title'], 30)}")
+    u = get_user(c.from_user.id)
+    if idx >= len(u["tracks"]):
+        return await c.answer("Трек не найден", show_alert=True)
+    u["queue"].append(idx)
+    save()
+    await c.answer(f"✚ {short(u['tracks'][idx]['title'], 30)}")
 
 
 @dp.callback_query(F.data == "close")
 async def close(c: types.CallbackQuery):
+    info_msgs.pop(c.message.chat.id, None)
     await c.message.delete()
     await c.answer()
 
 
 @dp.callback_query(F.data == "shuffle")
 async def shuffle(c: types.CallbackQuery):
-    data, user = get_user(c.from_user.id)
-    if len(user["queue"]) < 2:
+    u = get_user(c.from_user.id)
+    if len(u["queue"]) < 2:
         return await c.answer("В очереди нечего перемешивать", show_alert=True)
-    random.shuffle(user["queue"])
-    save(data)
+    random.shuffle(u["queue"])
+    save()
     await c.answer("⇄ Очередь перемешана")
 
 
 @dp.callback_query(F.data == "queue")
 async def show_queue(c: types.CallbackQuery):
-    _, user = get_user(c.from_user.id)
-    if not user["queue"]:
+    u = get_user(c.from_user.id)
+    await c.answer()
+    if not u["queue"]:
         text = "☰  Очередь пуста"
     else:
-        lines = [f"{n}.  {user['tracks'][i]['title']}" for n, i in enumerate(user["queue"], 1)]
-        text = "☰  <b>Очередь</b>\n\n" + "\n".join(lines)
-    await c.message.answer(text, parse_mode="HTML", reply_markup=menu())
-    await c.answer()
+        lines = [
+            f"{n}.  {esc(u['tracks'][i]['title'])}"
+            for n, i in enumerate(u["queue"], 1)
+        ]
+        text = "☰  <b>Очередь</b>\n\n" + fit(lines)
+    await info(c.message.chat.id, text)
 
 
 @dp.callback_query(F.data == "list")
 async def show_list(c: types.CallbackQuery):
-    _, user = get_user(c.from_user.id)
-    if not user["tracks"]:
+    u = get_user(c.from_user.id)
+    await c.answer()
+    if not u["tracks"]:
         text = "♪  Плейлист пуст"
     else:
-        lines = [f"{n}.  {t['title']}" for n, t in enumerate(user["tracks"], 1)]
-        text = "♪  <b>Плейлист</b>\n\n" + "\n".join(lines)
-    await c.message.answer(text, parse_mode="HTML", reply_markup=menu())
-    await c.answer()
+        lines = [f"{n}.  {esc(t['title'])}" for n, t in enumerate(u["tracks"], 1)]
+        text = "♪  <b>Плейлист</b>\n\n" + fit(lines)
+    await info(c.message.chat.id, text)
 
 
 @dp.callback_query(F.data == "clear")
 async def clear(c: types.CallbackQuery):
-    data, user = get_user(c.from_user.id)
-    user["queue"] = []
-    save(data)
+    u = get_user(c.from_user.id)
+    u["queue"] = []
+    save()
     await c.answer("✕ Очередь очищена")
 
 
 async def main():
-    await dp.start_polling(bot)
+    # polling_timeout=30: реже запросы к Telegram, меньше нагрузки
+    # allowed_updates: не получаем лишние типы событий
+    await dp.start_polling(
+        bot, polling_timeout=30, allowed_updates=["message", "callback_query"]
+    )
 
 
 if __name__ == "__main__":

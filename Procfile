@@ -1,1 +1,1 @@
-worker: python playlist_bot.py
+worker: python -OO playlist_bot.py
