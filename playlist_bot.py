@@ -66,17 +66,12 @@ async def wipe(chat_id, *stores):
         )
 
 
-locks = {}
-
-
 async def info(chat_id, text, kb=None):
-    lock = locks.setdefault(chat_id, asyncio.Lock())
-    async with lock:
-        await wipe(chat_id, info_msgs)
-        msg = await bot.send_message(
-            chat_id, text, parse_mode="HTML", reply_markup=kb or menu()
-        )
-        info_msgs[chat_id] = [msg.message_id]
+    await wipe(chat_id, info_msgs)
+    msg = await bot.send_message(
+        chat_id, text, parse_mode="HTML", reply_markup=kb or menu()
+    )
+    info_msgs[chat_id] = [msg.message_id]
 
 
 # ---------- кнопки ----------
@@ -107,47 +102,23 @@ async def start(m: types.Message):
     )
 
 
-pending = {}  # chat_id -> счётчики текущей пачки загрузки
-
-
-async def report_added(chat_id, u):
-    await asyncio.sleep(1.5)  # ждём, пока докинутся остальные файлы пачки
-    p = pending.pop(chat_id, None)
-    if not p:
-        return
-    lines = []
-    if p["added"]:
-        lines.append(f"✚  Добавлено: <b>{p['added']}</b>")
-        if p["added"] == 1:
-            lines[-1] += f"\n{esc(p['last'])}"
-    if p["dupes"]:
-        lines.append(f"✕  Уже были в плейлисте: {p['dupes']}")
-    lines.append(f"Всего треков: {len(u['tracks'])}")
-    await info(chat_id, "\n".join(lines))
-
-
 @dp.message(F.audio)
 async def add_track(m: types.Message):
     a = m.audio
     u = get_user(m.from_user.id)
-    p = pending.setdefault(
-        m.chat.id, {"added": 0, "dupes": 0, "last": "", "task": None}
-    )
     if any(t.get("uid") == a.file_unique_id for t in u["tracks"]):
-        p["dupes"] += 1
-    else:
-        title = (
-            f"{a.performer} — {a.title}"
-            if a.performer and a.title
-            else a.title or a.file_name or "Без названия"
-        )
-        u["tracks"].append({"id": a.file_id, "uid": a.file_unique_id, "title": title})
-        save()
-        p["added"] += 1
-        p["last"] = title
-    if p["task"]:
-        p["task"].cancel()
-    p["task"] = asyncio.create_task(report_added(m.chat.id, u))
+        return await info(m.chat.id, "✕  Этот трек уже есть в плейлисте")
+    title = (
+        f"{a.performer} — {a.title}"
+        if a.performer and a.title
+        else a.title or a.file_name or "Без названия"
+    )
+    u["tracks"].append({"id": a.file_id, "uid": a.file_unique_id, "title": title})
+    save()
+    await info(
+        m.chat.id,
+        f"✚  Добавлено: <b>{esc(title)}</b>\nВсего треков: {len(u['tracks'])}",
+    )
 
 
 # ---------- воспроизведение ----------
