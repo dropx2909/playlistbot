@@ -1,14 +1,18 @@
 import asyncio
 import json
+import logging
 import os
 import random
 from html import escape as esc
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+logging.basicConfig(level=logging.INFO)  # логи видны на Railway
+log = logging.getLogger("playlist")
 
 TOKEN = os.getenv("TOKEN")  # токен от @BotFather (переменная окружения)
 DB = Path(os.getenv("DB_PATH", "data.json"))
@@ -120,24 +124,33 @@ def spawn(coro):
 
 async def post_all_tracks(chat_id, uid):
     u = get_user(uid)
-    sent = 0
+    sent, failed = 0, []
     try:
         for t in list(u["tracks"]):
             while True:
                 try:
                     await bot.send_audio(chat_id, t["id"])
+                    sent += 1
                     break
                 except TelegramRetryAfter as e:
                     await asyncio.sleep(e.retry_after + 1)
-            sent += 1
+                except TelegramAPIError as e:
+                    log.error("не удалось отправить %s: %s", t["title"], e)
+                    failed.append(t["title"])
+                    break
             await asyncio.sleep(1.2)  # лимиты Telegram на частоту отправки
+        text = f"✓  Выложено треков: <b>{sent}</b>\n"
+        if failed:
+            text += f"✕  Не удалось: {len(failed)}\n" + fit(
+                [f"·  {esc(x)}" for x in failed[:20]], 1500
+            ) + "\n"
+        text += "Открой любой и слушай: плеер листает весь чат."
+    except Exception as e:
+        log.exception("выкладка прервалась")
+        text = f"✕  Выкладка прервалась: {esc(str(e))}\nВыложено: {sent}"
     finally:
         posting.discard(uid)
-    await info(
-        chat_id,
-        f"✓  Выложено треков: <b>{sent}</b>\n"
-        "Открой любой и слушай: плеер листает весь чат.",
-    )
+    await info(chat_id, text)
 
 
 @dp.message(Command("all"))
