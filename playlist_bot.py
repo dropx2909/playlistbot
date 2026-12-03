@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-logging.basicConfig(level=logging.INFO)  # логи видны на Railway
+logging.basicConfig(level=logging.WARNING)  # в логах Railway только ошибки
 log = logging.getLogger("playlist")
 
 TOKEN = os.getenv("TOKEN")  # токен от @BotFather (переменная окружения)
@@ -76,10 +76,15 @@ async def info(chat_id, text, kb=None):
     lock = locks.setdefault(chat_id, asyncio.Lock())
     async with lock:
         await wipe(chat_id, info_msgs)
-        msg = await bot.send_message(
-            chat_id, text, parse_mode="HTML", reply_markup=kb or menu()
-        )
-        info_msgs[chat_id] = [msg.message_id]
+        for _ in range(3):
+            try:
+                msg = await bot.send_message(
+                    chat_id, text, parse_mode="HTML", reply_markup=kb or menu()
+                )
+                info_msgs[chat_id] = [msg.message_id]
+                return
+            except TelegramRetryAfter as e:  # Telegram просит подождать
+                await asyncio.sleep(e.retry_after + 1)
 
 
 # ---------- кнопки ----------
